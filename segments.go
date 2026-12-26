@@ -92,14 +92,20 @@ type segmentMembersRequest struct {
 // or finds the service unavailable.
 const segmentMaxAttempts = 3
 
+// segmentMaxRetryAfter caps the wait a Retry-After header can ask for.
+const segmentMaxRetryAfter = 60 * time.Second
+
 // SegmentsClient changes who is in a list (manual) segment. It needs a
 // secret (sk_) key: public keys are refused. Unlike Client, its calls are
 // synchronous and report the API's answer.
 type SegmentsClient struct {
 	endpoint   string
-	key        string
 	http       *http.Client
 	retryAfter func(int) time.Duration
+
+	// The secret key is kept behind a function so that it isn't printed either
+	// when a struct that embeds the client is formatted, see Format.
+	key func() string
 }
 
 // NewSegments returns a client for list segment membership, authenticated
@@ -131,11 +137,24 @@ func NewSegments(secretKey string, opts ...Option) *SegmentsClient {
 		retryAfter = func(attempt int) time.Duration { return time.Second << attempt }
 	}
 	return &SegmentsClient{
-		endpoint:   strings.TrimRight(endpoint, "/"),
-		key:        secretKey,
-		http:       &http.Client{Transport: transport, Timeout: 30 * time.Second},
+		endpoint: strings.TrimRight(endpoint, "/"),
+		key:      func() string { return secretKey },
+		http: &http.Client{
+			Transport: transport,
+			Timeout:   30 * time.Second,
+			// A redirect is reported as an error instead of being followed.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 		retryAfter: retryAfter,
 	}
+}
+
+// Format implements fmt.Formatter: whatever the verb, the secret key and the
+// HTTP connections, which hold it too, are not printed.
+func (c SegmentsClient) Format(f fmt.State, _ rune) {
+	io.WriteString(f, "origamy.SegmentsClient{key: REDACTED}")
 }
 
 // AddMembers adds people to a list segment. Each person goes through the
@@ -208,7 +227,7 @@ func (c *SegmentsClient) post(ctx context.Context, segmentID int64, body segment
 		}
 		req.Header.Set("User-Agent", "origamy-go (version: "+Version+")")
 		req.Header.Set("Content-Type", "application/json")
-		req.SetBasicAuth(c.key, "")
+		req.SetBasicAuth(c.key(), "")
 
 		res, err := c.http.Do(req)
 		var wait time.Duration
@@ -277,6 +296,10 @@ func retryAfterHeader(v string) time.Duration {
 	secs, err := strconv.Atoi(strings.TrimSpace(v))
 	if err != nil || secs <= 0 {
 		return 0
+	}
+	// Compared in seconds, a huge value would overflow a Duration.
+	if secs > int(segmentMaxRetryAfter/time.Second) {
+		return segmentMaxRetryAfter
 	}
 	return time.Duration(secs) * time.Second
 }

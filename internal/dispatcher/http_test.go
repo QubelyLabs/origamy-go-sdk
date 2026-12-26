@@ -1,10 +1,15 @@
 package dispatcher
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -275,5 +280,97 @@ func TestNoopDispatcherHandlesMalformedPayload(t *testing.T) {
 	// Should not panic or return error for malformed input
 	if err := d.Send([]byte("not-json")); err != nil {
 		t.Errorf("NoopDispatcher should not error on malformed input: %v", err)
+	}
+}
+
+func TestHTTPDispatcherReturnsStatusError(t *testing.T) {
+	for code, retryable := range map[int]bool{
+		301: false, 400: false, 401: false, 408: true, 413: false, 429: true, 500: true, 503: true,
+	} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(code)
+			}))
+			defer server.Close()
+
+			err := NewHTTPDispatcher(Config{Endpoint: server.URL, WriteKey: "wk"}).Send([]byte(`{}`))
+			var status *StatusError
+			if !errors.As(err, &status) {
+				t.Fatalf("error: got %T %v, want *StatusError", err, err)
+			}
+			if status.StatusCode != code || status.Retryable() != retryable {
+				t.Errorf("got status %d retryable %v, want %d %v", status.StatusCode, status.Retryable(), code, retryable)
+			}
+		})
+	}
+}
+
+func TestHTTPDispatcherDoesNotFollowRedirects(t *testing.T) {
+	for _, code := range []int{301, 302, 303, 307, 308} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			var followed atomic.Bool
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/v1/batch" {
+					followed.Store(true)
+					return
+				}
+				http.Redirect(w, r, "/elsewhere", code)
+			}))
+			defer server.Close()
+
+			d := NewHTTPDispatcher(Config{Endpoint: server.URL, WriteKey: "wk"}, WithTransport(http.DefaultTransport))
+			if err := d.Send([]byte(`{}`)); err == nil {
+				t.Error("a redirect should be reported as a failure")
+			}
+			if followed.Load() {
+				t.Error("the redirect was followed")
+			}
+		})
+	}
+}
+
+func TestHTTPDispatcherTrimsEndpointSlash(t *testing.T) {
+	var gotPath string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+	}))
+	defer server.Close()
+
+	if err := NewHTTPDispatcher(Config{Endpoint: server.URL + "/proxy/"}).Send([]byte(`{}`)); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if gotPath != "/proxy/v1/batch" {
+		t.Errorf("path: got %s, want /proxy/v1/batch", gotPath)
+	}
+}
+
+func TestHTTPDispatcherBoundsErrorBody(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(400)
+		w.Write(bytes.Repeat([]byte("x"), 1<<20))
+	}))
+	defer server.Close()
+
+	var logged int
+	logf := func(format string, args ...interface{}) { logged = len(fmt.Sprintf(format, args...)) }
+	d := NewHTTPDispatcher(Config{Endpoint: server.URL, Logger: testLogger{logf: logf}})
+	if err := d.Send([]byte(`{}`)); err == nil {
+		t.Fatal("expected an error")
+	}
+	if logged < maxErrorBodyBytes || logged > maxErrorBodyBytes+100 {
+		t.Errorf("logged %d bytes, want about %d", logged, maxErrorBodyBytes)
+	}
+}
+
+func TestDispatchersDoNotPrintWriteKey(t *testing.T) {
+	config := Config{Endpoint: "https://events.origamy.io", WriteKey: "super-secret"}
+	httpDispatcher, noop := NewHTTPDispatcher(config), NewNoopDispatcher(config)
+
+	for _, format := range []string{"%v", "%+v", "%#v", "%s", "%d"} {
+		for _, v := range []any{httpDispatcher, *httpDispatcher, noop, *noop} {
+			if got := fmt.Sprintf(format, v); strings.Contains(got, "super-secret") {
+				t.Errorf("%s of %T prints the write key: %s", format, v, got)
+			}
+		}
 	}
 }

@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
@@ -39,7 +40,6 @@ type Client interface {
 
 type client struct {
 	Config
-	key string
 
 	// The message queue used to buffer messages before sending.
 	queue queue.Queue[Message]
@@ -91,7 +91,6 @@ func NewWithConfig(writeKey string, config Config) (cli Client, err error) {
 
 	c := &client{
 		Config:     config,
-		key:        writeKey,
 		queue:      msgQueue,
 		quit:       make(chan struct{}),
 		shutdown:   make(chan struct{}),
@@ -129,6 +128,12 @@ func makeDefaultDispatcher(writeKey string, config Config) dispatcher.Dispatcher
 	}
 
 	return dispatcher.NewHTTPDispatcher(dispConfig, opts...)
+}
+
+// Format implements fmt.Formatter so that logging a client doesn't print its
+// queue, its callbacks, or the connections that hold the write key.
+func (c *client) Format(f fmt.State, _ rune) {
+	io.WriteString(f, "origamy.Client{writeKey: REDACTED}")
 }
 
 func dereferenceMessage(msg Message) Message {
@@ -237,6 +242,15 @@ func (c *client) Enqueue(msg Message) (err error) {
 		return
 	}
 
+	// Serialize now: the message may hold maps that the application modifies
+	// after this method returned. A failure is reported to the callback, like
+	// any other message that could not be sent. A custom queue may need to know
+	// the message types, so it gets the message itself.
+	if _, ok := c.queue.(*queue.ChannelQueue[Message]); ok {
+		encoded, encodeErr := makeMessage(msg, maxMessageBytes)
+		msg = encodedMessage{Message: msg, encoded: encoded, err: encodeErr}
+	}
+
 	if err = c.queue.Enqueue(msg); err != nil {
 		// Convert queue errors to client errors
 		if c.queue.IsClosed() {
@@ -309,6 +323,14 @@ func (c *client) send(msgs []message) {
 			return
 		}
 
+		// Sending the same batch again can't fix a request the API refused.
+		var status *dispatcher.StatusError
+		if errors.As(err, &status) && !status.Retryable() {
+			c.errorf("%d messages dropped because the API refused them - %s", len(msgs), err)
+			c.notifyFailure(msgs, err)
+			return
+		}
+
 		// Wait for either a retry timeout or the client to be closed.
 		select {
 		case <-time.After(c.RetryAfter(i)):
@@ -374,13 +396,21 @@ func (c *client) push(q *messageQueue, m Message, wg *sync.WaitGroup, ex *execut
 	var msg message
 	var err error
 
-	if msg, err = makeMessage(m, maxMessageBytes); err != nil {
-		c.errorf("%s - %v", err, m)
+	if e, ok := m.(encodedMessage); ok {
+		m, msg, err = e.Message, e.encoded, e.err
+	} else {
+		msg, err = makeMessage(m, maxMessageBytes)
+	}
+
+	// Only the type of the message is logged, its content is personal data (and
+	// may be in use by the application).
+	if err != nil {
+		c.errorf("%s - %T", err, m)
 		c.notifyFailure([]message{{m, nil}}, err)
 		return
 	}
 
-	c.debugf("buffer (%d/%d) %v", len(q.pending), c.BatchSize, m)
+	c.debugf("buffer (%d/%d) %T", len(q.pending), c.BatchSize, m)
 
 	if msgs := q.push(msg); msgs != nil {
 		c.debugf("exceeded messages batch limit with batch of %d messages – flushing", len(msgs))

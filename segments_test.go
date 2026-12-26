@@ -8,7 +8,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -323,5 +325,56 @@ func TestSegmentsRejectsNonPositiveID(t *testing.T) {
 	var serr *SegmentError
 	if !errors.As(err, &serr) || serr.Code != SegmentErrInvalid {
 		t.Fatalf("error: got %v", err)
+	}
+}
+
+func TestSegmentsDoesNotFollowRedirects(t *testing.T) {
+	var n atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n.Add(1)
+		http.Redirect(w, r, "/elsewhere", http.StatusTemporaryRedirect)
+	}))
+	defer srv.Close()
+	segments := NewSegments("sk_test", WithEndpoint(srv.URL), WithRetryAfter(noWait))
+
+	_, err := segments.AddMembers(context.Background(), 42, []SegmentMember{{Email: "a@example.com"}})
+	var serr *SegmentError
+	if !errors.As(err, &serr) || serr.StatusCode != http.StatusTemporaryRedirect {
+		t.Errorf("error: got %v, want a 307 SegmentError", err)
+	}
+	if n.Load() != 1 {
+		t.Errorf("requests: got %d, want 1", n.Load())
+	}
+}
+
+func TestSegmentsCapsRetryAfter(t *testing.T) {
+	for header, want := range map[string]time.Duration{
+		"":                    0,
+		"soon":                0,
+		"-5":                  0,
+		"2":                   2 * time.Second,
+		"60":                  time.Minute,
+		"86400":               time.Minute,
+		"9223372036854775807": time.Minute,
+	} {
+		if got := retryAfterHeader(header); got != want {
+			t.Errorf("Retry-After %q: got %s, want %s", header, got, want)
+		}
+	}
+}
+
+func TestSegmentsDoesNotPrintSecretKey(t *testing.T) {
+	segments := NewSegments("sk_super_secret")
+	for _, format := range []string{"%v", "%+v", "%#v", "%s", "%d"} {
+		for _, v := range []any{segments, *segments} {
+			if got := fmt.Sprintf(format, v); strings.Contains(got, "sk_super_secret") {
+				t.Errorf("%s of %T prints the secret key: %s", format, v, got)
+			}
+		}
+	}
+
+	// fmt can't call methods on an unexported field.
+	if got := fmt.Sprintf("%+v", struct{ s SegmentsClient }{*segments}); strings.Contains(got, "sk_super_secret") {
+		t.Errorf("a struct holding the client prints the secret key: %s", got)
 	}
 }

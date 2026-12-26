@@ -258,7 +258,7 @@ Authentication uses HTTP Basic Auth with the write key as the username and an em
 | `WithQueue(q)`            | Set custom message queue                       |
 | `WithEndpoint(url)`       | Set API endpoint URL                           |
 | `WithInterval(d)`         | Set flush interval                             |
-| `WithBatchSize(n)`        | Set max batch size                             |
+| `WithBatchSize(n)`        | Set max batch size (up to 500)                 |
 | `WithVerbose(bool)`       | Enable verbose logging                         |
 | `WithLogger(l)`           | Set custom logger                              |
 | `WithCallback(c)`         | Set success/failure callbacks                  |
@@ -276,6 +276,9 @@ Authentication uses HTTP Basic Auth with the write key as the username and an em
 | Queue capacity  | 100 messages                |
 | Request timeout | 10 seconds                  |
 | Retry attempts  | 10 (exponential backoff)    |
+
+Network errors and the statuses 408, 429 and 5xx are retried. Any other status,
+redirects included, fails the batch at once.
 
 ## License
 

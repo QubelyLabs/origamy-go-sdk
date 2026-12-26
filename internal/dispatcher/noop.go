@@ -38,6 +38,9 @@ func WithColor(enabled bool) NoopOption {
 
 // NewNoopDispatcher creates a new noop dispatcher that logs to console.
 func NewNoopDispatcher(config Config, opts ...NoopOption) *NoopDispatcher {
+	// Nothing is sent, so there is no reason to hold on to the key.
+	config.WriteKey = ""
+
 	d := &NoopDispatcher{
 		config:  config,
 		writer:  os.Stdout,

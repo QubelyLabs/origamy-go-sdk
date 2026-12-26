@@ -44,3 +44,27 @@ func TestConfigInvalidBatchSize(t *testing.T) {
 		t.Error("invalid field error reported:", e)
 	}
 }
+
+func TestConfigBatchSizeIsClamped(t *testing.T) {
+	for size, want := range map[int]int{0: DefaultBatchSize, 1: 1, 500: 500, 501: 500, 10000: 500} {
+		if got := makeConfig(Config{BatchSize: size}).BatchSize; got != want {
+			t.Errorf("batch size %d: got %d, want %d", size, got, want)
+		}
+	}
+}
+
+func TestDefaultRetryAfter(t *testing.T) {
+	for attempt, limit := range map[int]time.Duration{
+		0:    100 * time.Millisecond,
+		1:    200 * time.Millisecond,
+		6:    6400 * time.Millisecond,
+		7:    10 * time.Second,
+		1000: 10 * time.Second,
+	} {
+		for i := 0; i < 100; i++ {
+			if got := defaultRetryAfter(attempt); got < limit/2 || got > limit {
+				t.Fatalf("attempt %d: got %s, want between %s and %s", attempt, got, limit/2, limit)
+			}
+		}
+	}
+}

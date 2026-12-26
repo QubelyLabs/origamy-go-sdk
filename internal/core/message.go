@@ -72,12 +72,20 @@ type message struct {
 func makeMessage(m Message, maxBytes int) (msg message, err error) {
 	if msg.json, err = json.Marshal(m); err == nil {
 		if len(msg.json) > maxBytes {
-			err = ErrMessageTooBig
+			msg.json, err = nil, ErrMessageTooBig
 		} else {
 			msg.msg = m
 		}
 	}
 	return
+}
+
+// encodedMessage is what the client puts on an in-memory queue: the message with
+// its serialized form, or the error that serializing it returned.
+type encodedMessage struct {
+	Message
+	encoded message
+	err     error
 }
 
 func (m message) MarshalJSON() ([]byte, error) {

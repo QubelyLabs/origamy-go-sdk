@@ -1,13 +1,13 @@
 package core
 
 import (
+	"math/rand/v2"
 	"net/http"
 	"time"
 
 	"github.com/QubelyLabs/origamy-go-sdk/internal/dispatcher"
 	"github.com/QubelyLabs/origamy-go-sdk/internal/queue"
 	"github.com/google/uuid"
-	"github.com/segmentio/backo-go"
 )
 
 // Instances of this type carry the different configuration options that may
@@ -41,6 +41,9 @@ type Config struct {
 	// The queue used to buffer messages before sending. This allows using
 	// different queue implementations (in-memory, RabbitMQ, Redis, etc.).
 	// If none is specified, a channel-based in-memory queue is created.
+	// Queues other than ChannelQueue receive the messages as they were passed to
+	// Enqueue, and the client serializes them after they leave the queue: don't
+	// modify a message's maps once it has been enqueued.
 	Queue queue.Queue[Message]
 
 	// The capacity of the message queue when using the default queue.
@@ -62,6 +65,8 @@ type Config struct {
 	// size or when the flushing interval timer triggers.
 	// Note that the API will still enforce a 500KB limit on each HTTP request
 	// which is independent from the number of embedded messages.
+	// Values above 500, the most messages the API accepts in one call, are
+	// lowered to 500.
 	BatchSize int
 
 	// When set to true the client will send more frequent and detailed messages
@@ -109,6 +114,9 @@ const DefaultInterval = 5 * time.Second
 // was explicitly set.
 const DefaultBatchSize = 250
 
+// The API refuses batches with more messages than this.
+const maxBatchMessages = 500
+
 // Verifies that fields that don't have zero-values are set to valid values,
 // returns an error describing the problem if a field was invalid.
 func (c *Config) validate() error {
@@ -154,12 +162,16 @@ func makeConfig(c Config) Config {
 		c.BatchSize = DefaultBatchSize
 	}
 
+	if c.BatchSize > maxBatchMessages {
+		c.BatchSize = maxBatchMessages
+	}
+
 	if c.DefaultContext == nil {
 		c.DefaultContext = &Context{}
 	}
 
 	if c.RetryAfter == nil {
-		c.RetryAfter = backo.DefaultBacko().Duration
+		c.RetryAfter = defaultRetryAfter
 	}
 
 	if c.uid == nil {
@@ -181,6 +193,21 @@ func makeConfig(c Config) Config {
 		Version: Version,
 	}
 	return c
+}
+
+// The default retry policy: the wait doubles from 100 milliseconds up to 10
+// seconds, and up to half of it is random so that clients which failed together
+// don't all retry at the same moment.
+func defaultRetryAfter(attempt int) time.Duration {
+	const base, limit = 100 * time.Millisecond, 10 * time.Second
+
+	wait := base
+	for i := 0; i < attempt && wait < limit; i++ {
+		wait *= 2
+	}
+	wait = min(wait, limit)
+
+	return wait/2 + rand.N(wait/2+1)
 }
 
 // This function returns a string representation of a UUID, it's the default

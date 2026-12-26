@@ -12,8 +12,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/QubelyLabs/origamy-go-sdk/internal/queue"
 )
 
 // Helper type used to implement the io.Reader interface on function values.
@@ -802,7 +805,7 @@ func TestClientResponseBodyError(t *testing.T) {
 	if err := <-errchan; err == nil {
 		t.Error("failure callback not triggered for a 400 response")
 
-	} else if err != testError {
+	} else if !errors.Is(err, testError) {
 		t.Errorf("invalid error returned by erroring response body: %T: %s", err, err)
 	}
 }
@@ -837,5 +840,127 @@ func TestClientMaxConcurrentRequests(t *testing.T) {
 
 	} else if err != ErrTooManyRequests {
 		t.Errorf("invalid error returned by erroring response body: %T: %s", err, err)
+	}
+}
+
+func TestClientRetriesOnlyWhatCanSucceed(t *testing.T) {
+	for code, want := range map[int]int32{301: 1, 400: 1, 401: 1, 413: 1, 408: 10, 429: 10, 503: 10} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			var requests atomic.Int32
+			errchan := make(chan error, 1)
+
+			client, _ := NewWithConfig("0123456789", Config{
+				Logger:   testLogger{t.Logf, t.Logf},
+				Callback: testCallback{nil, func(m Message, e error) { errchan <- e }},
+				Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					requests.Add(1)
+					return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+				}),
+				BatchSize:  1,
+				RetryAfter: func(int) time.Duration { return time.Millisecond },
+			})
+			defer client.Close()
+
+			client.Enqueue(Track{UserId: "A", Event: "B"})
+			if err := <-errchan; err == nil {
+				t.Error("failure callback called without an error")
+			}
+			if got := requests.Load(); got != want {
+				t.Errorf("requests: got %d, want %d", got, want)
+			}
+		})
+	}
+}
+
+// The application may modify its maps as soon as Enqueue has returned. Run with
+// -race, this also fails if the client still reads them.
+func TestEnqueueSnapshotsMessage(t *testing.T) {
+	body, server := mockServer()
+	defer server.Close()
+
+	client, _ := NewWithConfig("0123456789", Config{
+		Endpoint: server.URL,
+		Verbose:  true,
+		Logger:   testLogger{func(f string, a ...interface{}) { _ = fmt.Sprintf(f, a...) }, t.Logf},
+	})
+
+	props := Properties{"step": "before"}
+	for i := 0; i < 50; i++ {
+		client.Enqueue(Track{UserId: "A", Event: "B", Properties: props})
+	}
+	props["step"] = "after"
+	client.Close()
+
+	if got := string(<-body); strings.Contains(got, "after") {
+		t.Errorf("the batch holds a value set after Enqueue: %s", got)
+	}
+}
+
+// customQueue is an application's own queue, which may rely on message types.
+type customQueue struct {
+	*queue.ChannelQueue[Message]
+	got chan Message
+}
+
+func (q customQueue) Enqueue(m Message) error {
+	q.got <- m
+	return q.ChannelQueue.Enqueue(m)
+}
+
+func TestCustomQueueReceivesPlainMessages(t *testing.T) {
+	body, server := mockServer()
+	defer server.Close()
+
+	q := customQueue{queue.NewChannelQueue[Message](), make(chan Message, 1)}
+	client, _ := NewWithConfig("0123456789", Config{Endpoint: server.URL, Queue: q})
+	client.Enqueue(Track{UserId: "A", Event: "B"})
+	client.Close()
+
+	if m, ok := (<-q.got).(Track); !ok || m.Event != "B" {
+		t.Errorf("queued message: got %#v, want the Track", m)
+	}
+	if got := string(<-body); !strings.Contains(got, `"event": "B"`) {
+		t.Errorf("batch: got %s", got)
+	}
+}
+
+func TestTooBigMessageIsNotLogged(t *testing.T) {
+	logs := make(chan string, 10)
+	failed := make(chan Message, 1)
+	logf := func(f string, a ...interface{}) { logs <- fmt.Sprintf(f, a...) }
+
+	client, _ := NewWithConfig("0123456789", Config{
+		Verbose: true,
+		Logger:  testLogger{logf, logf},
+		Callback: testCallback{nil, func(m Message, e error) {
+			if e != ErrMessageTooBig {
+				t.Errorf("error: got %v, want ErrMessageTooBig", e)
+			}
+			failed <- m
+		}},
+		Transport: testTransportOK,
+	})
+	client.Enqueue(Identify{UserId: "jane", Traits: Traits{"bio": strings.Repeat("private ", 5000)}})
+	client.Close()
+	close(logs)
+
+	if m, ok := (<-failed).(Identify); !ok || m.UserId != "jane" {
+		t.Errorf("callback message: got %T", m)
+	}
+	for line := range logs {
+		if strings.Contains(line, "private") || strings.Contains(line, "jane") {
+			t.Errorf("log line holds message content: %.80s", line)
+		}
+	}
+}
+
+func TestClientDoesNotPrintWriteKey(t *testing.T) {
+	c := New("super-secret")
+	defer c.Close()
+
+	for _, format := range []string{"%v", "%+v", "%#v", "%s"} {
+		if got := fmt.Sprintf(format, c); strings.Contains(got, "super-secret") {
+			t.Errorf("%s prints the write key: %s", format, got)
+		}
 	}
 }

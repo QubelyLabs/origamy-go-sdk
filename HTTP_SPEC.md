@@ -353,10 +353,10 @@ Controls which downstream integrations receive the event:
 
 | Limit                  | Value                 |
 | ---------------------- | --------------------- |
-| Max batch size         | 500,000 bytes (500KB) |
+| Max batch size         | 500,000 bytes (500KB), 500 events |
 | Max message size       | 32,000 bytes (32KB)   |
 | Request timeout        | 10 seconds            |
-| Retry attempts         | 10 (exponential backoff) |
+| Retry attempts         | 10 (exponential backoff), on network errors, 408, 429 and 5xx |
 
 ---
 

@@ -14,18 +14,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+
+      # Supply-chain gate (same script as origamy-control-plane): flags code
+      # hidden behind long whitespace runs, the GlassWorm payload marker, and
+      # "fonts" that are really scripts. Runs before any code of the repo does.
+      - name: Hidden-code / masqueraded-payload scan
+        run: ./scripts/check-hidden-code.sh .
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: go.mod
+          # Not go.mod's version: that is the oldest Go the SDK supports, and the
+          # scan below would report the vulnerabilities of its standard library.
+          go-version: stable
       - name: gofmt
         run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - run: go vet ./...
       - run: go test -race ./...
       - name: Known-vulnerability scan (govulncheck)
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
-
-      # Supply-chain gate (same script as origamy-control-plane): flags code
-      # hidden behind long whitespace runs, the GlassWorm payload marker, and
-      # "fonts" that are really scripts.
-      - name: Hidden-code / masqueraded-payload scan
-        run: ./scripts/check-hidden-code.sh .
